@@ -4,187 +4,328 @@
 #include <cmath>
 
 #include <opencv2/geometry/2d.hpp>  // OpenCV 5: getRotationMatrix2D moved out of imgproc.hpp
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
 namespace rubik {
 
-PoseSample load_and_letterbox(const cv::Mat& image_bgr, double cx, double cy, double w, double h,
-                               const std::array<std::array<double, 3>, 8>& kpts_norm, int imgsz) {
-    int ow = image_bgr.cols, oh = image_bgr.rows;
-    int long_side = std::max(ow, oh);
-    double scale = long_side <= imgsz ? 1.0 : static_cast<double>(imgsz) / long_side;
-    int content_w = std::clamp(static_cast<int>(std::lround(ow * scale)), 1, imgsz);
-    int content_h = std::clamp(static_cast<int>(std::lround(oh * scale)), 1, imgsz);
+namespace {
 
-    cv::Mat content;
-    if (content_w == ow && content_h == oh) {
-        content = image_bgr;
-    } else {
-        cv::resize(image_bgr, content, cv::Size(content_w, content_h), 0, 0, cv::INTER_LINEAR);
+constexpr double kPadValue = 114.0;
+
+double uniform(std::mt19937& rng, double lo, double hi) { return std::uniform_real_distribution<double>(lo, hi)(rng); }
+
+void shift_instances(std::vector<Instance>& instances, double dx, double dy) {
+    for (auto& inst : instances) {
+        inst.box[0] += dx;
+        inst.box[2] += dx;
+        inst.box[1] += dy;
+        inst.box[3] += dy;
+        for (auto& k : inst.kpts) {
+            k[0] += dx;
+            k[1] += dy;
+        }
     }
-    int pad_x = (imgsz - content_w) / 2;
-    int pad_y = (imgsz - content_h) / 2;
+}
 
+// ultralytics Instances.clip(w, h): boxes clipped to the image, keypoints outside it get
+// v = 0 and are then clipped too.
+void clip_instances(std::vector<Instance>& instances, double w, double h) {
+    for (auto& inst : instances) {
+        inst.box[0] = std::clamp(inst.box[0], 0.0, w);
+        inst.box[2] = std::clamp(inst.box[2], 0.0, w);
+        inst.box[1] = std::clamp(inst.box[1], 0.0, h);
+        inst.box[3] = std::clamp(inst.box[3], 0.0, h);
+        for (auto& k : inst.kpts) {
+            if (k[0] < 0 || k[0] > w || k[1] < 0 || k[1] > h) k[2] = 0.0;
+            k[0] = std::clamp(k[0], 0.0, w);
+            k[1] = std::clamp(k[1], 0.0, h);
+        }
+    }
+}
+
+void remove_zero_area(std::vector<Instance>& instances) {
+    instances.erase(std::remove_if(instances.begin(), instances.end(),
+                                   [](const Instance& i) {
+                                       return (i.box[2] - i.box[0]) * (i.box[3] - i.box[1]) <= 0.0;
+                                   }),
+                    instances.end());
+}
+
+cv::Point2d transform(const cv::Matx33d& M, double x, double y, bool divide) {
+    double tx = M(0, 0) * x + M(0, 1) * y + M(0, 2);
+    double ty = M(1, 0) * x + M(1, 1) * y + M(1, 2);
+    if (!divide) return {tx, ty};
+    double tz = M(2, 0) * x + M(2, 1) * y + M(2, 2);
+    return {tx / tz, ty / tz};
+}
+
+}  // namespace
+
+PoseSample load_resized(const cv::Mat& image_bgr, const std::vector<Instance>& instances_norm, int imgsz) {
+    int w0 = image_bgr.cols, h0 = image_bgr.rows;
+    double r = static_cast<double>(imgsz) / std::max(w0, h0);
     PoseSample out;
-    out.image = cv::Mat(imgsz, imgsz, CV_8UC3, cv::Scalar(114, 114, 114));
-    content.copyTo(out.image(cv::Rect(pad_x, pad_y, content_w, content_h)));
-
-    auto map_x = [&](double nx) { return (nx * ow * scale + pad_x) / imgsz; };
-    auto map_y = [&](double ny) { return (ny * oh * scale + pad_y) / imgsz; };
-
-    double x1 = map_x(cx - w / 2.0), y1 = map_y(cy - h / 2.0);
-    double x2 = map_x(cx + w / 2.0), y2 = map_y(cy + h / 2.0);
-    out.cx = (x1 + x2) / 2.0;
-    out.cy = (y1 + y2) / 2.0;
-    out.w = x2 - x1;
-    out.h = y2 - y1;
-
-    for (int i = 0; i < 8; ++i) {
-        out.kpts[i] = {map_x(kpts_norm[i][0]), map_y(kpts_norm[i][1]), kpts_norm[i][2]};
+    if (r != 1.0) {
+        int w = std::min(static_cast<int>(std::ceil(w0 * r)), imgsz);
+        int h = std::min(static_cast<int>(std::ceil(h0 * r)), imgsz);
+        cv::resize(image_bgr, out.image, cv::Size(w, h), 0, 0, cv::INTER_LINEAR);
+    } else {
+        out.image = image_bgr.clone();
+    }
+    double w = out.image.cols, h = out.image.rows;
+    out.instances = instances_norm;
+    for (auto& inst : out.instances) {
+        inst.box[0] *= w;
+        inst.box[2] *= w;
+        inst.box[1] *= h;
+        inst.box[3] *= h;
+        for (auto& k : inst.kpts) {
+            k[0] *= w;
+            k[1] *= h;
+        }
     }
     return out;
 }
 
-PoseSample apply_random_affine(const PoseSample& in, const AugmentConfig& cfg, std::mt19937& rng) {
-    int S = cfg.imgsz;
-    std::uniform_real_distribution<double> deg_dist(-cfg.degrees, cfg.degrees);
-    std::uniform_real_distribution<double> scale_dist(1.0 - cfg.scale, 1.0 + cfg.scale);
-    std::uniform_real_distribution<double> shear_dist(-cfg.shear, cfg.shear);
-    std::uniform_real_distribution<double> trans_dist(-cfg.translate, cfg.translate);
+PoseSample letterbox_square(const PoseSample& in, int imgsz) {
+    // The sample is already resized (long side == imgsz), so LetterBox only pads.
+    double dw = (imgsz - in.image.cols) / 2.0, dh = (imgsz - in.image.rows) / 2.0;
+    // ultralytics: top = round(dh - 0.1), left = round(dw - 0.1) -> floor for .0/.5 values
+    int left = static_cast<int>(std::floor(dw)), top = static_cast<int>(std::floor(dh));
+    PoseSample out;
+    out.image = cv::Mat(imgsz, imgsz, CV_8UC3, cv::Scalar::all(kPadValue));
+    in.image.copyTo(out.image(cv::Rect(left, top, in.image.cols, in.image.rows)));
+    out.instances = in.instances;
+    shift_instances(out.instances, left, top);
+    return out;
+}
 
-    double angle = deg_dist(rng);
-    double sc = std::max(0.1, scale_dist(rng));
-    double shear_x = shear_dist(rng) * CV_PI / 180.0;
-    double shear_y = shear_dist(rng) * CV_PI / 180.0;
-    double tx = trans_dist(rng) * S;
-    double ty = trans_dist(rng) * S;
-
-    cv::Point2f center(S / 2.0f, S / 2.0f);
-    cv::Mat R2x3 = cv::getRotationMatrix2D(center, angle, sc);
-    cv::Mat R = cv::Mat::eye(3, 3, CV_64F);
-    cv::Mat R2x3d;
-    R2x3.convertTo(R2x3d, CV_64F);
-    R2x3d.copyTo(R(cv::Rect(0, 0, 3, 2)));
-
-    cv::Mat Sh = cv::Mat::eye(3, 3, CV_64F);
-    Sh.at<double>(0, 1) = std::tan(shear_x);
-    Sh.at<double>(1, 0) = std::tan(shear_y);
-
-    cv::Mat T = cv::Mat::eye(3, 3, CV_64F);
-    T.at<double>(0, 2) = tx;
-    T.at<double>(1, 2) = ty;
-
-    cv::Mat M = T * Sh * R;  // 3x3, applied as: canvas_point = M * source_point
-
-    cv::Mat warped;
-    cv::warpAffine(in.image, warped, M(cv::Rect(0, 0, 3, 2)), cv::Size(S, S), cv::INTER_LINEAR, cv::BORDER_CONSTANT,
-                    cv::Scalar(114, 114, 114));
-
-    auto transform_point = [&](double nx, double ny) -> cv::Point2d {
-        cv::Mat pt = (cv::Mat_<double>(3, 1) << nx * S, ny * S, 1.0);
-        cv::Mat res = M * pt;
-        return {res.at<double>(0, 0) / S, res.at<double>(1, 0) / S};
-    };
+PoseSample apply_mosaic(const std::array<const PoseSample*, 4>& samples, int imgsz, std::mt19937& rng) {
+    const int s = imgsz;
+    // yc, xc = int(random.uniform(-border, 2 * s + border)), border = -s // 2
+    int yc = static_cast<int>(uniform(rng, s / 2, 2 * s - s / 2));
+    int xc = static_cast<int>(uniform(rng, s / 2, 2 * s - s / 2));
 
     PoseSample out;
-    out.image = warped;
-
-    double x1 = in.cx - in.w / 2.0, y1 = in.cy - in.h / 2.0;
-    double x2 = in.cx + in.w / 2.0, y2 = in.cy + in.h / 2.0;
-    std::array<cv::Point2d, 4> corners = {transform_point(x1, y1), transform_point(x2, y1), transform_point(x2, y2),
-                                           transform_point(x1, y2)};
-    double min_x = corners[0].x, max_x = corners[0].x, min_y = corners[0].y, max_y = corners[0].y;
-    for (const auto& p : corners) {
-        min_x = std::min(min_x, p.x);
-        max_x = std::max(max_x, p.x);
-        min_y = std::min(min_y, p.y);
-        max_y = std::max(max_y, p.y);
+    out.image = cv::Mat(2 * s, 2 * s, CV_8UC3, cv::Scalar::all(kPadValue));
+    for (int i = 0; i < 4; ++i) {
+        const PoseSample& p = *samples[i];
+        int h = p.image.rows, w = p.image.cols;
+        int x1a, y1a, x2a, y2a, x1b, y1b, x2b, y2b;
+        if (i == 0) {  // top left
+            x1a = std::max(xc - w, 0), y1a = std::max(yc - h, 0), x2a = xc, y2a = yc;
+            x1b = w - (x2a - x1a), y1b = h - (y2a - y1a), x2b = w, y2b = h;
+        } else if (i == 1) {  // top right
+            x1a = xc, y1a = std::max(yc - h, 0), x2a = std::min(xc + w, s * 2), y2a = yc;
+            x1b = 0, y1b = h - (y2a - y1a), x2b = std::min(w, x2a - x1a), y2b = h;
+        } else if (i == 2) {  // bottom left
+            x1a = std::max(xc - w, 0), y1a = yc, x2a = xc, y2a = std::min(s * 2, yc + h);
+            x1b = w - (x2a - x1a), y1b = 0, x2b = w, y2b = std::min(y2a - y1a, h);
+        } else {  // bottom right
+            x1a = xc, y1a = yc, x2a = std::min(xc + w, s * 2), y2a = std::min(s * 2, yc + h);
+            x1b = 0, y1b = 0, x2b = std::min(w, x2a - x1a), y2b = std::min(y2a - y1a, h);
+        }
+        if (x2a > x1a && y2a > y1a) {
+            p.image(cv::Rect(x1b, y1b, x2b - x1b, y2b - y1b)).copyTo(out.image(cv::Rect(x1a, y1a, x2a - x1a, y2a - y1a)));
+        }
+        std::vector<Instance> shifted = p.instances;
+        shift_instances(shifted, x1a - x1b, y1a - y1b);
+        out.instances.insert(out.instances.end(), shifted.begin(), shifted.end());
     }
-    min_x = std::clamp(min_x, 0.0, 1.0);
-    max_x = std::clamp(max_x, 0.0, 1.0);
-    min_y = std::clamp(min_y, 0.0, 1.0);
-    max_y = std::clamp(max_y, 0.0, 1.0);
-    out.cx = (min_x + max_x) / 2.0;
-    out.cy = (min_y + max_y) / 2.0;
-    out.w = std::max(1e-6, max_x - min_x);
-    out.h = std::max(1e-6, max_y - min_y);
+    clip_instances(out.instances, 2.0 * s, 2.0 * s);
+    remove_zero_area(out.instances);
+    return out;
+}
 
-    for (int i = 0; i < 8; ++i) {
-        cv::Point2d p = transform_point(in.kpts[i][0], in.kpts[i][1]);
-        double v = in.kpts[i][2];
-        if (p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0) v = 0.0;
-        out.kpts[i] = {std::clamp(p.x, 0.0, 1.0), std::clamp(p.y, 0.0, 1.0), v};
+PoseSample apply_random_perspective(const PoseSample& in, const AugmentConfig& cfg, std::mt19937& rng) {
+    const int S = cfg.imgsz;
+    cv::Matx33d C = cv::Matx33d::eye();
+    C(0, 2) = -in.image.cols / 2.0;
+    C(1, 2) = -in.image.rows / 2.0;
+
+    cv::Matx33d P = cv::Matx33d::eye();
+    P(2, 0) = uniform(rng, -cfg.perspective, cfg.perspective);
+    P(2, 1) = uniform(rng, -cfg.perspective, cfg.perspective);
+
+    double a = uniform(rng, -cfg.degrees, cfg.degrees);
+    double s = uniform(rng, 1 - cfg.scale, 1 + cfg.scale);
+    cv::Mat R2 = cv::getRotationMatrix2D(cv::Point2f(0, 0), a, s);
+    cv::Matx33d R = cv::Matx33d::eye();
+    for (int r = 0; r < 2; ++r)
+        for (int c = 0; c < 3; ++c) R(r, c) = R2.at<double>(r, c);
+
+    cv::Matx33d Sh = cv::Matx33d::eye();
+    Sh(0, 1) = std::tan(uniform(rng, -cfg.shear, cfg.shear) * CV_PI / 180.0);
+    Sh(1, 0) = std::tan(uniform(rng, -cfg.shear, cfg.shear) * CV_PI / 180.0);
+
+    cv::Matx33d T = cv::Matx33d::eye();
+    T(0, 2) = uniform(rng, 0.5 - cfg.translate, 0.5 + cfg.translate) * S;
+    T(1, 2) = uniform(rng, 0.5 - cfg.translate, 0.5 + cfg.translate) * S;
+
+    cv::Matx33d M = T * Sh * R * P * C;  // order matters (right to left)
+    const bool persp = cfg.perspective != 0.0;
+
+    PoseSample out;
+    const cv::Scalar border = cv::Scalar::all(kPadValue);
+    if (persp) {
+        cv::warpPerspective(in.image, out.image, cv::Mat(M), cv::Size(S, S), cv::INTER_LINEAR, cv::BORDER_CONSTANT, border);
+    } else {
+        cv::Matx23d M2(M(0, 0), M(0, 1), M(0, 2), M(1, 0), M(1, 1), M(1, 2));
+        cv::warpAffine(in.image, out.image, cv::Mat(M2), cv::Size(S, S), cv::INTER_LINEAR, cv::BORDER_CONSTANT, border);
+    }
+
+    std::vector<Instance> moved;
+    moved.reserve(in.instances.size());
+    std::vector<std::array<double, 4>> scaled_orig;
+    for (const auto& inst : in.instances) {
+        Instance n;
+        const auto& b = inst.box;
+        std::array<cv::Point2d, 4> pts = {transform(M, b[0], b[1], persp), transform(M, b[2], b[3], persp),
+                                          transform(M, b[0], b[3], persp), transform(M, b[2], b[1], persp)};
+        double x1 = pts[0].x, x2 = pts[0].x, y1 = pts[0].y, y2 = pts[0].y;
+        for (const auto& p : pts) {
+            x1 = std::min(x1, p.x), x2 = std::max(x2, p.x);
+            y1 = std::min(y1, p.y), y2 = std::max(y2, p.y);
+        }
+        n.box = {x1, y1, x2, y2};
+        for (int k = 0; k < 8; ++k) {
+            cv::Point2d p = transform(M, inst.kpts[k][0], inst.kpts[k][1], /*divide=*/true);
+            double v = inst.kpts[k][2];
+            if (p.x < 0 || p.y < 0 || p.x > S || p.y > S) v = 0.0;
+            n.kpts[k] = {p.x, p.y, v};
+        }
+        moved.push_back(n);
+        scaled_orig.push_back({b[0] * s, b[1] * s, b[2] * s, b[3] * s});
+    }
+    clip_instances(moved, S, S);
+
+    // box_candidates(wh_thr=2, ar_thr=100, area_thr=0.10)
+    constexpr double eps = 1e-16;
+    for (size_t i = 0; i < moved.size(); ++i) {
+        double w1 = scaled_orig[i][2] - scaled_orig[i][0], h1 = scaled_orig[i][3] - scaled_orig[i][1];
+        double w2 = moved[i].box[2] - moved[i].box[0], h2 = moved[i].box[3] - moved[i].box[1];
+        double ar = std::max(w2 / (h2 + eps), h2 / (w2 + eps));
+        if (w2 > 2 && h2 > 2 && w2 * h2 / (w1 * h1 + eps) > 0.10 && ar < 100) out.instances.push_back(moved[i]);
     }
     return out;
+}
+
+namespace {
+
+// albumentations.augmentations.blur.functional.sample_odd_from_range.
+int sample_odd(std::mt19937& rng, int low, int high) {
+    low = std::max(3, low + (low % 2 == 0));
+    high = std::max(std::max(3, high + (high % 2 == 0)), low);
+    if (low == high) return low;
+    return low + 2 * std::uniform_int_distribution<int>(0, (high - low) / 2)(rng);
+}
+
+// albumentations create_motion_kernel(allow_shifted=True), normalised to sum 1.
+cv::Mat motion_kernel(std::mt19937& rng, int ksize) {
+    const double angle = uniform(rng, 0.0, 360.0) * CV_PI / 180.0;
+    const double direction = uniform(rng, -1.0, 1.0);
+    const int center = ksize / 2;
+    const double line = ksize / 2;
+    double t0 = -line, t1 = line;
+    if (direction < 0) t1 = line * (1 + direction);
+    if (direction > 0) t0 = -line * (1 - direction);
+    const double shift_x = uniform(rng, -1.0, 1.0) * line / 2;
+    const double shift_y = uniform(rng, -1.0, 1.0) * line / 2;
+    cv::Mat kernel = cv::Mat::zeros(ksize, ksize, CV_32F);
+    for (int i = 0; i < ksize; ++i) {
+        double t = ksize == 1 ? t0 : t0 + (t1 - t0) * i / (ksize - 1);
+        // np.round rounds half to even, like std::nearbyint in the default rounding mode.
+        int x = static_cast<int>(std::clamp(std::nearbyint(center + std::cos(angle) * t + shift_x), 0.0, ksize - 1.0));
+        int y = static_cast<int>(std::clamp(std::nearbyint(center + std::sin(angle) * t + shift_y), 0.0, ksize - 1.0));
+        kernel.at<float>(y, x) = 1.0f;
+    }
+    if (cv::countNonZero(kernel) == 0) kernel.at<float>(center, center) = 1.0f;
+    return kernel / cv::sum(kernel)[0];
+}
+
+}  // namespace
+
+void apply_blur_and_jpeg(cv::Mat& image, const AugmentConfig& cfg, std::mt19937& rng) {
+    if (cfg.blur_p <= 0 || image.empty()) return;
+    std::uniform_real_distribution<double> prob(0.0, 1.0);
+    if (prob(rng) < cfg.blur_p) {
+        cv::Mat kernel = motion_kernel(rng, sample_odd(rng, 3, 9));
+        cv::filter2D(image, image, -1, kernel);
+    }
+    if (prob(rng) < cfg.blur_p / 2) {
+        const double sigma = uniform(rng, 0.5, 3.0);
+        int size = std::uniform_int_distribution<int>(3, 7)(rng);
+        if (size % 2 == 0) size += 1;
+        cv::Mat k1(size, 1, CV_32F);
+        double total = 0;
+        for (int i = 0; i < size; ++i) {
+            double x = i - size / 2;
+            total += k1.at<float>(i) = static_cast<float>(std::exp(-0.5 * (x / sigma) * (x / sigma)));
+        }
+        k1 /= total;
+        cv::sepFilter2D(image, image, -1, k1, k1);
+    }
+    if (prob(rng) < cfg.blur_p) {
+        const int quality = std::uniform_int_distribution<int>(40, 95)(rng);
+        std::vector<uchar> buf;
+        cv::imencode(".jpg", image, buf, {cv::IMWRITE_JPEG_QUALITY, quality});
+        image = cv::imdecode(buf, cv::IMREAD_COLOR);
+    }
 }
 
 void apply_hsv_jitter(cv::Mat& image, const AugmentConfig& cfg, std::mt19937& rng) {
-    std::uniform_real_distribution<double> u(-1.0, 1.0);
-    double rh = 1.0 + u(rng) * cfg.hsv_h;
-    double rs = 1.0 + u(rng) * cfg.hsv_s;
-    double rv = 1.0 + u(rng) * cfg.hsv_v;
+    if (cfg.hsv_h == 0 && cfg.hsv_s == 0 && cfg.hsv_v == 0) return;
+    double rh = uniform(rng, -1, 1) * cfg.hsv_h;
+    double rs = uniform(rng, -1, 1) * cfg.hsv_s;
+    double rv = uniform(rng, -1, 1) * cfg.hsv_v;
+
+    cv::Mat lut_hue(1, 256, CV_8U), lut_sat(1, 256, CV_8U), lut_val(1, 256, CV_8U);
+    for (int x = 0; x < 256; ++x) {
+        double hue = std::fmod(x + rh * 180.0, 180.0);
+        if (hue < 0) hue += 180.0;  // numpy % follows the divisor's sign
+        lut_hue.at<uchar>(x) = static_cast<uchar>(hue);
+        lut_sat.at<uchar>(x) = static_cast<uchar>(std::clamp(x * (rs + 1), 0.0, 255.0));
+        lut_val.at<uchar>(x) = static_cast<uchar>(std::clamp(x * (rv + 1), 0.0, 255.0));
+    }
+    lut_sat.at<uchar>(0) = 0;
 
     cv::Mat hsv;
     cv::cvtColor(image, hsv, cv::COLOR_BGR2HSV);
     std::vector<cv::Mat> ch;
     cv::split(hsv, ch);
-    ch[0].convertTo(ch[0], -1, rh, 0);
-    ch[1].convertTo(ch[1], -1, rs, 0);
-    ch[2].convertTo(ch[2], -1, rv, 0);
+    cv::LUT(ch[0], lut_hue, ch[0]);
+    cv::LUT(ch[1], lut_sat, ch[1]);
+    cv::LUT(ch[2], lut_val, ch[2]);
     cv::merge(ch, hsv);
     cv::cvtColor(hsv, image, cv::COLOR_HSV2BGR);
 }
 
-void apply_random_erasing(cv::Mat& image, const AugmentConfig& cfg, std::mt19937& rng) {
-    std::uniform_real_distribution<double> prob(0.0, 1.0);
-    if (prob(rng) > cfg.erasing_prob) return;
-
-    int S = image.cols;
-    std::uniform_real_distribution<double> area_frac(0.02, 0.2);
-    std::uniform_real_distribution<double> aspect(0.3, 3.3);
-    double area = area_frac(rng) * S * S;
-    double ar = aspect(rng);
-    int w = std::clamp(static_cast<int>(std::sqrt(area * ar)), 1, S);
-    int h = std::clamp(static_cast<int>(std::sqrt(area / ar)), 1, S);
-    std::uniform_int_distribution<int> xd(0, std::max(0, S - w));
-    std::uniform_int_distribution<int> yd(0, std::max(0, S - h));
-    int x = xd(rng), y = yd(rng);
-    image(cv::Rect(x, y, std::min(w, S - x), std::min(h, S - y))).setTo(cv::Scalar(114, 114, 114));
-}
-
-PoseSample apply_mosaic(const std::array<PoseSample, 4>& samples, int imgsz, std::mt19937& rng) {
-    int S = imgsz;
-    cv::Mat canvas(2 * S, 2 * S, CV_8UC3, cv::Scalar(114, 114, 114));
-    std::array<cv::Point, 4> offsets = {{{0, 0}, {S, 0}, {0, S}, {S, S}}};
-
-    std::array<std::array<double, 4>, 4> boxes{};                  // per sub-image: cx,cy,w,h (normalized to 2S canvas)
-    std::array<std::array<std::array<double, 3>, 8>, 4> all_kpts;  // per sub-image
-
-    for (int i = 0; i < 4; ++i) {
-        samples[i].image.copyTo(canvas(cv::Rect(offsets[i].x, offsets[i].y, S, S)));
-        double ox = offsets[i].x, oy = offsets[i].y;
-        boxes[i] = {(samples[i].cx * S + ox) / (2 * S), (samples[i].cy * S + oy) / (2 * S), samples[i].w * S / (2 * S),
-                    samples[i].h * S / (2 * S)};
-        for (int k = 0; k < 8; ++k) {
-            double kx = (samples[i].kpts[k][0] * S + ox) / (2 * S);
-            double ky = (samples[i].kpts[k][1] * S + oy) / (2 * S);
-            all_kpts[i][k] = {kx, ky, samples[i].kpts[k][2]};
+void apply_random_flips(PoseSample& sample, const AugmentConfig& cfg, std::mt19937& rng) {
+    if (cfg.flip_idx.size() != 8) return;  // ultralytics disables flips without a flip_idx
+    const double w = sample.image.cols, h = sample.image.rows;
+    auto reorder = [&](Instance& inst) {
+        auto old = inst.kpts;
+        for (int k = 0; k < 8; ++k) inst.kpts[k] = old[cfg.flip_idx[k]];
+    };
+    if (cfg.flipud > 0 && uniform(rng, 0, 1) < cfg.flipud) {
+        cv::flip(sample.image, sample.image, 0);
+        for (auto& inst : sample.instances) {
+            double y1 = h - inst.box[3], y2 = h - inst.box[1];
+            inst.box[1] = y1, inst.box[3] = y2;
+            for (auto& k : inst.kpts) k[1] = h - k[1];
+            reorder(inst);
         }
     }
-
-    // Uniform 2S->S downscale preserves normalized (fraction-of-canvas) coordinates
-    // exactly, so no further coordinate adjustment is needed after resizing.
-    PoseSample out;
-    cv::resize(canvas, out.image, cv::Size(S, S), 0, 0, cv::INTER_LINEAR);
-
-    std::uniform_int_distribution<int> pick(0, 3);
-    int idx = pick(rng);
-    out.cx = boxes[idx][0];
-    out.cy = boxes[idx][1];
-    out.w = boxes[idx][2];
-    out.h = boxes[idx][3];
-    out.kpts = all_kpts[idx];
-    return out;
+    if (cfg.fliplr > 0 && uniform(rng, 0, 1) < cfg.fliplr) {
+        cv::flip(sample.image, sample.image, 1);
+        for (auto& inst : sample.instances) {
+            double x1 = w - inst.box[2], x2 = w - inst.box[0];
+            inst.box[0] = x1, inst.box[2] = x2;
+            for (auto& k : inst.kpts) k[0] = w - k[0];
+            reorder(inst);
+        }
+    }
 }
 
 }  // namespace rubik

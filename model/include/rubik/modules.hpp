@@ -7,13 +7,14 @@
 
 namespace rubik {
 
-// Conv2d (no bias) + BatchNorm2d + SiLU. autopad: p = k/2 when not given.
+// Conv2d (no bias) + BatchNorm2d(eps=1e-3, momentum=0.03) + SiLU. autopad: p = k/2 when not given.
 struct ConvImpl : torch::nn::Module {
-    ConvImpl(int c1, int c2, int k = 1, int s = 1, int p = -1, int g = 1);
+    ConvImpl(int c1, int c2, int k = 1, int s = 1, int p = -1, int g = 1, bool act = true);
     torch::Tensor forward(const torch::Tensor& x);
 
     torch::nn::Conv2d conv{nullptr};
     torch::nn::BatchNorm2d bn{nullptr};
+    bool act = true;  // SiLU after BN (ultralytics Conv(act=False) -> identity)
 };
 TORCH_MODULE(Conv);
 
@@ -39,7 +40,8 @@ struct C2fImpl : torch::nn::Module {
 };
 TORCH_MODULE(C2f);
 
-// Spatial Pyramid Pooling - Fast: 1x1 reduce, 3x sequential maxpool(k=5,s=1) concat, 1x1 expand.
+// Spatial Pyramid Pooling - Fast: 1x1 reduce (no activation, as ultralytics 8.4 builds it from
+// yolov8n-pose.yaml), 3x sequential maxpool(k=5,s=1) concat, 1x1 expand.
 struct SPPFImpl : torch::nn::Module {
     SPPFImpl(int c1, int c2, int k = 5);
     torch::Tensor forward(const torch::Tensor& x);

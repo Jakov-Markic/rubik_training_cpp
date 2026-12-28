@@ -1,200 +1,282 @@
 #include "rubik/loss.hpp"
 
+#include <algorithm>
 #include <cmath>
-#include <vector>
-
-#include "rubik/modules.hpp"
 
 namespace rubik {
 
 namespace {
 
-// [N,4] xyxy pairwise (elementwise, N vs N) IoU.
-torch::Tensor bbox_iou_xyxy(const torch::Tensor& b1, const torch::Tensor& b2) {
-    auto x1 = torch::max(b1.select(1, 0), b2.select(1, 0));
-    auto y1 = torch::max(b1.select(1, 1), b2.select(1, 1));
-    auto x2 = torch::min(b1.select(1, 2), b2.select(1, 2));
-    auto y2 = torch::min(b1.select(1, 3), b2.select(1, 3));
-    auto inter = (x2 - x1).clamp_min(0) * (y2 - y1).clamp_min(0);
-    auto area1 = (b1.select(1, 2) - b1.select(1, 0)).clamp_min(0) * (b1.select(1, 3) - b1.select(1, 1)).clamp_min(0);
-    auto area2 = (b2.select(1, 2) - b2.select(1, 0)).clamp_min(0) * (b2.select(1, 3) - b2.select(1, 1)).clamp_min(0);
-    return inter / (area1 + area2 - inter + 1e-7);
-}
+constexpr double kIouEps = 1e-7;  // ultralytics bbox_iou eps
+constexpr double kTalEps = 1e-9;  // ultralytics TaskAlignedAssigner eps
+constexpr int64_t kTopk = 10;
+constexpr double kAlpha = 0.5, kBeta = 6.0;
+constexpr double kMinStride = 8.0;   // TaskAlignedAssigner.stride[0]
+constexpr double kStrideVal = 16.0;  // TaskAlignedAssigner.stride_val = stride[1]
 
-torch::Tensor ciou_xyxy(const torch::Tensor& pred, const torch::Tensor& target) {
-    auto iou = bbox_iou_xyxy(pred, target);
-    auto px1 = pred.select(1, 0), py1 = pred.select(1, 1), px2 = pred.select(1, 2), py2 = pred.select(1, 3);
-    auto tx1 = target.select(1, 0), ty1 = target.select(1, 1), tx2 = target.select(1, 2), ty2 = target.select(1, 3);
-    auto pcx = (px1 + px2) / 2, pcy = (py1 + py2) / 2;
-    auto tcx = (tx1 + tx2) / 2, tcy = (ty1 + ty2) / 2;
-    auto pw = (px2 - px1).clamp_min(1e-7), ph = (py2 - py1).clamp_min(1e-7);
-    auto tw = (tx2 - tx1).clamp_min(1e-7), th = (ty2 - ty1).clamp_min(1e-7);
-    auto cw = torch::max(px2, tx2) - torch::min(px1, tx1);
-    auto ch = torch::max(py2, ty2) - torch::min(py1, ty1);
-    auto c2 = cw.pow(2) + ch.pow(2) + 1e-7;
-    auto rho2 = (pcx - tcx).pow(2) + (pcy - tcy).pow(2);
-    auto v = (4.0 / (M_PI * M_PI)) * torch::pow(torch::atan(tw / th) - torch::atan(pw / ph), 2);
+using torch::indexing::Ellipsis;
+using torch::indexing::Slice;
+
+// ultralytics utils/metrics.py bbox_iou(box1, box2, xywh=False, CIoU=True). Inputs broadcast
+// over leading dims, last dim = x1,y1,x2,y2. Returns [..., 1].
+torch::Tensor bbox_ciou(const torch::Tensor& box1, const torch::Tensor& box2) {
+    auto b1 = box1.chunk(4, -1), b2 = box2.chunk(4, -1);
+    auto &b1_x1 = b1[0], &b1_y1 = b1[1], &b1_x2 = b1[2], &b1_y2 = b1[3];
+    auto &b2_x1 = b2[0], &b2_y1 = b2[1], &b2_x2 = b2[2], &b2_y2 = b2[3];
+    auto w1 = b1_x2 - b1_x1, h1 = b1_y2 - b1_y1 + kIouEps;
+    auto w2 = b2_x2 - b2_x1, h2 = b2_y2 - b2_y1 + kIouEps;
+
+    auto inter = (torch::minimum(b1_x2, b2_x2) - torch::maximum(b1_x1, b2_x1)).clamp_min(0) *
+                 (torch::minimum(b1_y2, b2_y2) - torch::maximum(b1_y1, b2_y1)).clamp_min(0);
+    auto uni = w1 * h1 + w2 * h2 - inter + kIouEps;
+    auto iou = inter / uni;
+
+    auto cw = torch::maximum(b1_x2, b2_x2) - torch::minimum(b1_x1, b2_x1);
+    auto ch = torch::maximum(b1_y2, b2_y2) - torch::minimum(b1_y1, b2_y1);
+    auto c2 = cw.pow(2) + ch.pow(2) + kIouEps;
+    auto rho2 = ((b2_x1 + b2_x2 - b1_x1 - b1_x2).pow(2) + (b2_y1 + b2_y2 - b1_y1 - b1_y2).pow(2)) / 4;
+    auto v = (4.0 / (M_PI * M_PI)) * (torch::atan(w2 / h2) - torch::atan(w1 / h1)).pow(2);
     torch::Tensor alpha;
     {
         torch::NoGradGuard no_grad;
-        alpha = v / (v - iou + (1.0 + 1e-7));
+        alpha = v / (v - iou + (1 + kIouEps));
     }
     return iou - (rho2 / c2 + v * alpha);
 }
 
-// pred: [P,4,reg_max] logits, target: [P,4] continuous ltrb in grid-cell units.
-torch::Tensor dfl_ce_loss(const torch::Tensor& pred, const torch::Tensor& target, int reg_max) {
-    auto tl = target.floor();
-    auto tr = tl + 1;
-    auto wl = tr - target;
-    auto wr = target - tl;
-    auto tl_idx = tl.clamp(0, reg_max - 1).to(torch::kLong).reshape({-1});
-    auto tr_idx = tr.clamp(0, reg_max - 1).to(torch::kLong).reshape({-1});
-
-    auto pred_flat = pred.reshape({-1, reg_max});
-    namespace F = torch::nn::functional;
-    auto ce_l = F::cross_entropy(pred_flat, tl_idx, F::CrossEntropyFuncOptions().reduction(torch::kNone));
-    auto ce_r = F::cross_entropy(pred_flat, tr_idx, F::CrossEntropyFuncOptions().reduction(torch::kNone));
-    auto loss = ce_l * wl.reshape({-1}) + ce_r * wr.reshape({-1});
-    return loss.mean();
+torch::Tensor xyxy2xywh(const torch::Tensor& x) {
+    auto y = torch::empty_like(x);
+    y.index_put_({Ellipsis, 0}, (x.index({Ellipsis, 0}) + x.index({Ellipsis, 2})) / 2);
+    y.index_put_({Ellipsis, 1}, (x.index({Ellipsis, 1}) + x.index({Ellipsis, 3})) / 2);
+    y.index_put_({Ellipsis, 2}, x.index({Ellipsis, 2}) - x.index({Ellipsis, 0}));
+    y.index_put_({Ellipsis, 3}, x.index({Ellipsis, 3}) - x.index({Ellipsis, 1}));
+    return y;
 }
 
-// Softmax-weighted expectation over reg_max bins (stateless equivalent of DFLImpl).
-// box_bca: [B, 4*reg_max, A] -> [B, 4, A] ltrb, grid-cell units.
-torch::Tensor dfl_decode(const torch::Tensor& box_bca, int reg_max) {
-    auto sizes = box_bca.sizes();
-    int64_t B = sizes[0], A = sizes[2];
-    auto y = box_bca.view({B, 4, reg_max, A}).transpose(1, 2);  // [B, reg_max, 4, A]
-    y = torch::softmax(y, 1);
-    auto weight = torch::arange(reg_max, y.options()).view({1, reg_max, 1, 1});
-    auto expectation = (y * weight).sum(1);  // [B, 4, A]
-    return expectation;
+torch::Tensor xywh2xyxy(const torch::Tensor& x) {
+    auto xy = x.index({Ellipsis, Slice(0, 2)});
+    auto half_wh = x.index({Ellipsis, Slice(2, 4)}) / 2;
+    return torch::cat({xy - half_wh, xy + half_wh}, -1);
+}
+
+struct Assignment {
+    torch::Tensor target_bboxes;  // [B, A, 4] pixels, xyxy
+    torch::Tensor target_scores;  // [B, A, 1]
+    torch::Tensor fg_mask;        // [B, A] bool
+    torch::Tensor target_gt_idx;  // [B, A] int64
+};
+
+// ultralytics TaskAlignedAssigner._forward for nc=1, topk=topk2=10, alpha=0.5, beta=6.
+// pd_scores [B,A,1] (sigmoid), pd_bboxes [B,A,4] px, anc_points [A,2] px,
+// gt_bboxes [B,M,4] px xyxy, mask_gt [B,M,1] float (1 = real object, 0 = padding).
+Assignment task_aligned_assign(const torch::Tensor& pd_scores, const torch::Tensor& pd_bboxes,
+                               const torch::Tensor& anc_points, const torch::Tensor& gt_bboxes,
+                               const torch::Tensor& mask_gt) {
+    torch::NoGradGuard no_grad;
+    const int64_t B = pd_scores.size(0), A = pd_scores.size(1), M = gt_bboxes.size(1);
+    Assignment out;
+    if (M == 0) {
+        out.target_bboxes = torch::zeros_like(pd_bboxes);
+        out.target_scores = torch::zeros_like(pd_scores);
+        out.fg_mask = torch::zeros({B, A}, pd_scores.options().dtype(torch::kBool));
+        out.target_gt_idx = torch::zeros({B, A}, pd_scores.options().dtype(torch::kLong));
+        return out;
+    }
+
+    // select_candidates_in_gts: anchor centres strictly inside the gt box; sides smaller than
+    // the smallest stride (8 px) are widened to stride_val (16 px) so tiny boxes get candidates.
+    auto gt_xywh = xyxy2xywh(gt_bboxes);
+    auto wh = gt_xywh.index({Ellipsis, Slice(2, 4)});
+    auto wh_mask = (wh < kMinStride).logical_and(mask_gt.to(torch::kBool));
+    gt_xywh.index_put_({Ellipsis, Slice(2, 4)}, torch::where(wh_mask, torch::full_like(wh, kStrideVal), wh));
+    auto gt_widened = xywh2xyxy(gt_xywh);
+    auto lt = gt_widened.index({Ellipsis, Slice(0, 2)}).unsqueeze(2);  // [B,M,1,2]
+    auto rb = gt_widened.index({Ellipsis, Slice(2, 4)}).unsqueeze(2);
+    auto ax = anc_points.index({Slice(), 0}), ay = anc_points.index({Slice(), 1});
+    auto mask_in_gts = ((ax - lt.index({Ellipsis, 0})) > kTalEps)
+                           .logical_and((ay - lt.index({Ellipsis, 1})) > kTalEps)
+                           .logical_and((rb.index({Ellipsis, 0}) - ax) > kTalEps)
+                           .logical_and((rb.index({Ellipsis, 1}) - ay) > kTalEps);  // [B,M,A]
+
+    // get_box_metrics: only anchors inside a real gt get a non-zero metric.
+    auto metric_mask = mask_in_gts.logical_and(mask_gt.to(torch::kBool));  // [B,M,A]
+    auto ciou = bbox_ciou(gt_bboxes.unsqueeze(2), pd_bboxes.unsqueeze(1)).squeeze(-1).clamp_min(0);  // [B,M,A]
+    auto overlaps = torch::where(metric_mask, ciou, torch::zeros_like(ciou));
+    auto bbox_scores = pd_scores.index({Ellipsis, 0}).unsqueeze(1).expand({B, M, A});
+    auto align_metric = torch::where(metric_mask, bbox_scores.pow(kAlpha) * ciou.pow(kBeta), torch::zeros_like(ciou));
+
+    // select_topk_candidates
+    auto topk = torch::topk(align_metric, kTopk, -1, /*largest=*/true);
+    auto topk_idxs = std::get<1>(topk);
+    auto topk_mask = mask_gt.expand({B, M, kTopk}).to(torch::kBool);
+    topk_idxs.masked_fill_(topk_mask.logical_not(), 0);
+    auto count = torch::zeros({B, M, A}, topk_idxs.options().dtype(torch::kInt8));
+    count.scatter_add_(-1, topk_idxs, torch::ones_like(topk_idxs, topk_idxs.options().dtype(torch::kInt8)));
+    count.masked_fill_(count > 1, 0);
+
+    auto mask_pos = count.to(pd_scores.scalar_type()) * mask_in_gts.to(pd_scores.scalar_type()) * mask_gt;  // [B,M,A]
+
+    // select_highest_overlaps: an anchor claimed by several gts goes to the one it overlaps most.
+    auto fg = mask_pos.sum(-2);  // [B,A]
+    if (fg.max().item<double>() > 1) {
+        auto mask_multi = (fg.unsqueeze(1) > 1).expand({B, M, A});
+        auto max_idx = overlaps.argmax(1);  // [B,A]
+        auto is_max = torch::zeros_like(mask_pos);
+        is_max.scatter_(1, max_idx.unsqueeze(1), 1);
+        mask_pos = torch::where(mask_multi, is_max, mask_pos);
+        fg = mask_pos.sum(-2);
+    }
+    auto target_gt_idx = mask_pos.argmax(-2);  // [B,A]
+
+    // get_targets
+    auto batch_ind = torch::arange(B, target_gt_idx.options()).unsqueeze(-1);
+    auto flat_idx = target_gt_idx + batch_ind * M;
+    out.target_bboxes = gt_bboxes.reshape({-1, 4}).index({flat_idx});  // [B,A,4]
+    auto target_scores = (fg > 0).to(pd_scores.scalar_type()).unsqueeze(-1);  // one-hot of class 0
+
+    // normalise by the best alignment of each gt, scaled to that gt's best overlap
+    align_metric = align_metric * mask_pos;
+    auto pos_align_metrics = align_metric.amax(-1, true);  // [B,M,1]
+    auto pos_overlaps = (overlaps * mask_pos).amax(-1, true);
+    align_metric = align_metric * pos_overlaps / (pos_align_metrics + kTalEps);
+    auto norm_align_metric = align_metric.amax(-2).unsqueeze(-1);  // [B,A,1]
+
+    out.target_scores = target_scores * norm_align_metric;
+    out.fg_mask = fg > 0;
+    out.target_gt_idx = target_gt_idx;
+    return out;
+}
+
+// ultralytics DFLoss: per anchor, mean over the 4 sides of the interpolated CE.
+// pred: [P*4, reg_max] logits, target: [P, 4] ltrb (grid units). Returns [P, 1].
+torch::Tensor dfl_loss(const torch::Tensor& pred, torch::Tensor target, int reg_max) {
+    target = target.clamp(0, reg_max - 1 - 0.01);
+    auto tl = target.to(torch::kLong);
+    auto tr = tl + 1;
+    auto wl = tr.to(target.scalar_type()) - target;
+    auto wr = 1 - wl;
+    auto logp = torch::log_softmax(pred, 1);
+    auto l = logp.gather(1, tl.view({-1, 1})).view(tl.sizes()) * wl;
+    auto r = logp.gather(1, tr.view({-1, 1})).view(tl.sizes()) * wr;
+    return -(l + r).mean(-1, true);
 }
 
 }  // namespace
 
-LossOutput compute_loss(const PoseRawOutput& raw, const torch::Tensor& targets_in, int imgsz,
-                         const LossWeights& w) {
+LossOutput compute_loss(const PoseRawOutput& raw, const PoseTargets& targets, const LossWeights& w) {
     auto device = raw.box[0].device();
-    // Read every GT scalar from one CPU-side copy of targets, not `.item<double>()` calls
-    // on the GPU tensor: each `.item<>()` on a CUDA tensor forces a blocking device sync,
-    // and the per-image loop below used to do ~28 of them (4 for the box, 3*8 for the
-    // keypoints) -- at batch=8 that's ~224 blocking syncs per training step, which was the
-    // actual bottleneck (a WDDM CUDA kernel-launch/sync round-trip costs far more than the
-    // tiny compute this model does per anchor). A single .to(kCPU) copy up front removes
-    // essentially all of it; the one sync that's inherent to the algorithm itself is
-    // torch::nonzero() below (CUDA has to know the match count to size its output, so that
-    // one blocking sync per image can't be avoided without a fundamentally different -
-    // padded/masked - assignment scheme).
-    torch::Tensor targets_cpu = targets_in.to(torch::kCPU).contiguous();
-    auto targets_acc = targets_cpu.accessor<float, 2>();
-    int64_t B = raw.box[0].size(0);
+    const int64_t B = raw.box[0].size(0);
 
-    auto box_raw = flatten_levels(raw.box);              // [B, A, 4*reg_max]
-    auto cls_raw = flatten_levels(raw.cls).squeeze(-1);   // [B, A]  (nc == 1)
-    auto kpt_raw = flatten_levels(raw.kpt);               // [B, A, 24]
+    auto pred_distri = flatten_levels(raw.box);  // [B, A, 4*reg_max]
+    auto pred_scores = flatten_levels(raw.cls);  // [B, A, 1]
+    auto pred_kpts_raw = flatten_levels(raw.kpt);  // [B, A, 24]
+    auto dtype = pred_scores.scalar_type();
+    const int64_t A = pred_scores.size(1);
 
     Anchors anchors = make_anchors(raw.box, raw.strides);
-    auto anchor_points = anchors.points.to(device);   // [A, 2] grid units
-    auto stride_tensor = anchors.strides.to(device);  // [A, 1]
-    int64_t A = anchor_points.size(0);
+    auto anchor_points = anchors.points.to(device);   // [A,2] grid units
+    auto stride_tensor = anchors.strides.to(device);  // [A,1]
+    const double img_h = static_cast<double>(raw.box[0].size(2) * raw.strides[0]);
+    const double img_w = static_cast<double>(raw.box[0].size(3) * raw.strides[0]);
 
-    auto box_for_dfl = box_raw.transpose(1, 2).contiguous();  // [B, 4*reg_max, A]
-    auto ltrb_grid = dfl_decode(box_for_dfl, kRegMax).transpose(1, 2);  // [B, A, 4]
-    auto pred_bbox_grid = dist2bbox(ltrb_grid, anchor_points);          // [B, A, 4] xyxy, grid units
-    auto pred_bbox_px = pred_bbox_grid * stride_tensor;                 // [B, A, 4] xyxy, pixel units
+    // Targets -> padded [B, M, ...] (ultralytics v8DetectionLoss.preprocess).
+    auto batch_idx = targets.batch_idx.to(torch::kCPU, torch::kLong);
+    const int64_t N = batch_idx.numel();
+    std::vector<int64_t> counts(B, 0), within(N, 0);
+    auto bi = batch_idx.accessor<int64_t, 1>();
+    for (int64_t i = 0; i < N; ++i) within[i] = counts[bi[i]]++;
+    const int64_t M = N == 0 ? 0 : *std::max_element(counts.begin(), counts.end());
 
-    auto kpt_view = kpt_raw.view({B, A, kNumKeypoints, 3});
-    auto raw_xy = kpt_view.slice(-1, 0, 2);                                       // [B, A, 8, 2]
-    auto pred_kpt_vis_logit = kpt_view.select(-1, 2);                             // [B, A, 8]
-    auto ap_xy = (anchor_points - 0.5).view({1, A, 1, 2});
-    auto stride_4d = stride_tensor.view({1, A, 1, 1});
-    auto pred_kpt_px = (raw_xy * 2.0 + ap_xy) * stride_4d;  // [B, A, 8, 2] pixel units
-
-    auto anchor_px = anchor_points * stride_tensor;  // [A, 2]
-    auto ax = anchor_px.select(1, 0), ay = anchor_px.select(1, 1);
-
-    torch::Tensor cls_target = torch::zeros({B, A}, cls_raw.options());
-    std::vector<torch::Tensor> box_losses, dfl_losses, kpt_losses;
-
-    for (int64_t b = 0; b < B; ++b) {
-        double gt_cx = targets_acc[b][0] * imgsz, gt_cy = targets_acc[b][1] * imgsz;
-        double gt_w = targets_acc[b][2] * imgsz, gt_h = targets_acc[b][3] * imgsz;
-        double gx1 = gt_cx - gt_w / 2, gy1 = gt_cy - gt_h / 2, gx2 = gt_cx + gt_w / 2, gy2 = gt_cy + gt_h / 2;
-
-        auto inside = (ax > gx1).logical_and(ax < gx2).logical_and(ay > gy1).logical_and(ay < gy2);
-        auto inside_idx = torch::nonzero(inside).squeeze(-1);
-        if (inside_idx.numel() == 0) {
-            auto dist2 = (ax - gt_cx).pow(2) + (ay - gt_cy).pow(2);
-            inside_idx = torch::argmin(dist2).view({1});
-        }
-
-        auto cand_boxes = pred_bbox_px[b].index_select(0, inside_idx);
-        auto gt_box_row = torch::tensor({gx1, gy1, gx2, gy2}, cand_boxes.options()).view({1, 4});
-        auto ious = bbox_iou_xyxy(cand_boxes, gt_box_row.expand({cand_boxes.size(0), 4})).detach();
-
-        auto cand_cls_score = torch::sigmoid(cls_raw[b].index_select(0, inside_idx)).detach();
-        auto metric = torch::pow(cand_cls_score, 0.5) * torch::pow(ious.clamp_min(0), 6.0);
-
-        int64_t topk = std::min<int64_t>(10, inside_idx.numel());
-        auto [topk_vals, topk_local] = torch::topk(metric, topk);
-        auto pos_idx = inside_idx.index_select(0, topk_local);
-        int64_t P = pos_idx.numel();
-
-        cls_target[b].index_fill_(0, pos_idx, 1.0);
-
-        auto pos_pred_boxes = pred_bbox_px[b].index_select(0, pos_idx);
-        auto gt_box_rep = gt_box_row.expand({P, 4});
-        auto ciou = ciou_xyxy(pos_pred_boxes, gt_box_rep);
-        box_losses.push_back((1.0 - ciou).mean());
-
-        auto pos_anchor_pts = anchor_points.index_select(0, pos_idx);  // [P,2]
-        auto pos_strides = stride_tensor.index_select(0, pos_idx);     // [P,1]
-        auto gt_x1y1 = torch::tensor({gx1, gy1}, pos_anchor_pts.options()).view({1, 2});
-        auto gt_x2y2 = torch::tensor({gx2, gy2}, pos_anchor_pts.options()).view({1, 2});
-        auto target_lt = pos_anchor_pts - gt_x1y1 / pos_strides;
-        auto target_rb = gt_x2y2 / pos_strides - pos_anchor_pts;
-        auto target_ltrb = torch::cat({target_lt, target_rb}, 1).clamp(0.0, kRegMax - 1.01);
-
-        auto pos_box_raw = box_raw[b].index_select(0, pos_idx).view({P, 4, kRegMax});
-        dfl_losses.push_back(dfl_ce_loss(pos_box_raw, target_ltrb, kRegMax));
-
-        auto pos_kpt_px = pred_kpt_px[b].index_select(0, pos_idx);              // [P,8,2]
-        auto pos_kpt_vis_logit = pred_kpt_vis_logit[b].index_select(0, pos_idx);  // [P,8]
-
-        std::vector<float> gt_kxy(16), gt_v(8);
-        for (int k = 0; k < 8; ++k) {
-            gt_kxy[2 * k] = targets_acc[b][5 + 3 * k] * imgsz;
-            gt_kxy[2 * k + 1] = targets_acc[b][5 + 3 * k + 1] * imgsz;
-            gt_v[k] = targets_acc[b][5 + 3 * k + 2];
-        }
-        auto gt_kxy_t = torch::from_blob(gt_kxy.data(), {8, 2}, torch::kFloat32).clone().to(device).view({1, 8, 2});
-        auto gt_v_t = torch::from_blob(gt_v.data(), {8}, torch::kFloat32).clone().to(device).view({1, 8});
-        auto vis_mask = (gt_v_t > 0).to(torch::kFloat32).expand({P, 8});
-
-        double scale = std::sqrt(std::max(gt_w * gt_h, 1.0)) + 1e-6;
-        constexpr double kSigma = 0.1;
-        auto d2 = (pos_kpt_px - gt_kxy_t.expand({P, 8, 2})).pow(2).sum(-1);  // [P,8]
-        auto oks = torch::exp(-d2 / (2.0 * scale * scale * kSigma * kSigma));
-        auto pos_kpt_loss = ((1.0 - oks) * vis_mask).sum() / vis_mask.sum().clamp_min(1.0);
-
-        auto vis_target = (gt_v_t > 0).to(torch::kFloat32).expand({P, 8});
-        auto vis_loss = torch::binary_cross_entropy_with_logits(pos_kpt_vis_logit, vis_target);
-
-        kpt_losses.push_back(pos_kpt_loss * w.kpt_pos + vis_loss * w.kpt_vis);
+    auto fopts = pred_scores.options();
+    auto gt_bboxes = torch::zeros({B, M, 4}, fopts);
+    auto mask_gt = torch::zeros({B, M, 1}, fopts);
+    auto gt_kpts = torch::zeros({B, M, kNumKeypoints, 3}, fopts);
+    if (N > 0) {
+        auto within_t = torch::from_blob(within.data(), {N}, torch::kLong).clone().to(device);
+        auto bidx = batch_idx.to(device);
+        auto scale = torch::tensor({img_w, img_h, img_w, img_h}, fopts);
+        auto boxes_px = xywh2xyxy(targets.bboxes.to(device, dtype) * scale);
+        gt_bboxes.index_put_({bidx, within_t}, boxes_px);
+        // ultralytics: mask_gt = gt_bboxes.sum(2) > 0
+        mask_gt = (gt_bboxes.sum(2, true) > 0).to(dtype);
+        auto kpts = targets.keypoints.to(device, dtype).clone();
+        kpts.index({Ellipsis, 0}).mul_(img_w);
+        kpts.index({Ellipsis, 1}).mul_(img_h);
+        gt_kpts.index_put_({bidx, within_t}, kpts);
     }
 
-    auto cls_loss = torch::binary_cross_entropy_with_logits(cls_raw, cls_target);
-    auto box_loss = torch::stack(box_losses).mean();
-    auto dfl_loss = torch::stack(dfl_losses).mean();
-    auto kpt_loss = torch::stack(kpt_losses).mean();
+    // bbox_decode: softmax over the reg_max bins of each side -> expected ltrb (grid units).
+    auto proj = torch::arange(kRegMax, fopts);
+    auto ltrb = pred_distri.view({B, A, 4, kRegMax}).softmax(3).matmul(proj);
+    auto pred_bboxes = dist2bbox(ltrb, anchor_points);  // [B, A, 4] xyxy grid units
+
+    Assignment asg = task_aligned_assign(pred_scores.detach().sigmoid(), (pred_bboxes.detach() * stride_tensor),
+                                         anchor_points * stride_tensor, gt_bboxes, mask_gt);
+
+    auto target_scores_sum = torch::clamp_min(asg.target_scores.sum(), 1.0);
+
+    namespace F = torch::nn::functional;
+    auto cls_loss = F::binary_cross_entropy_with_logits(
+                        pred_scores, asg.target_scores,
+                        F::BinaryCrossEntropyWithLogitsFuncOptions().reduction(torch::kNone))
+                        .sum() /
+                    target_scores_sum;
+
+    auto zero = torch::zeros({}, fopts);
+    torch::Tensor box_loss = zero, dfl = zero, pose_loss = zero, kobj_loss = zero;
+
+    auto fg = asg.fg_mask;
+    if (fg.any().item<bool>()) {
+        auto target_bboxes_grid = asg.target_bboxes / stride_tensor;  // [B,A,4]
+        auto weight = asg.target_scores.index({fg}).sum(-1, true);    // [P,1]
+
+        // BboxLoss: CIoU + DFL
+        auto iou = bbox_ciou(pred_bboxes.index({fg}), target_bboxes_grid.index({fg}));
+        box_loss = ((1.0 - iou) * weight).sum() / target_scores_sum;
+
+        auto ap = anchor_points.unsqueeze(0);
+        auto target_ltrb = torch::cat({ap - target_bboxes_grid.index({Ellipsis, Slice(0, 2)}),
+                                       target_bboxes_grid.index({Ellipsis, Slice(2, 4)}) - ap},
+                                      -1)
+                               .clamp(0, kRegMax - 1 - 0.01);  // bbox2dist(reg_max - 1)
+        auto dfl_per = dfl_loss(pred_distri.index({fg}).view({-1, kRegMax}), target_ltrb.index({fg}), kRegMax);
+        dfl = (dfl_per * weight).sum() / target_scores_sum;
+
+        // Keypoints (v8PoseLoss.calculate_keypoints_loss), everything in grid units.
+        auto idx = asg.target_gt_idx.unsqueeze(-1).unsqueeze(-1).expand({B, A, kNumKeypoints, 3});
+        auto selected = gt_kpts.gather(1, idx);  // [B,A,8,3]
+        auto gt_kpt = selected.index({fg}).clone();  // [P,8,3]
+        auto fg_strides = stride_tensor.view({1, A}).expand({B, A}).index({fg});  // [P]
+        gt_kpt.index({Ellipsis, Slice(0, 2)}).div_(fg_strides.view({-1, 1, 1}));
+        auto fg_boxes = target_bboxes_grid.index({fg});
+        auto area = ((fg_boxes.index({Slice(), 2}) - fg_boxes.index({Slice(), 0})) *
+                     (fg_boxes.index({Slice(), 3}) - fg_boxes.index({Slice(), 1})))
+                        .unsqueeze(1);  // [P,1]
+
+        auto kpt_view = pred_kpts_raw.view({B, A, kNumKeypoints, 3});
+        auto ap_xy = anchor_points.view({1, A, 1, 2}) - 0.5;
+        auto pred_xy = kpt_view.index({Ellipsis, Slice(0, 2)}) * 2.0 + ap_xy;  // kpts_decode
+        auto pred_xy_fg = pred_xy.index({fg});                                 // [P,8,2]
+        auto pred_vis_fg = kpt_view.index({Ellipsis, 2}).index({fg});          // [P,8]
+
+        auto kpt_mask = gt_kpt.index({Ellipsis, 2}) != 0;  // [P,8]
+        auto kpt_mask_f = kpt_mask.to(dtype);
+        auto d = (pred_xy_fg.index({Ellipsis, 0}) - gt_kpt.index({Ellipsis, 0})).pow(2) +
+                 (pred_xy_fg.index({Ellipsis, 1}) - gt_kpt.index({Ellipsis, 1})).pow(2);
+        auto factor = static_cast<double>(kNumKeypoints) / (kpt_mask_f.sum(1) + 1e-9);
+        const double sigma = 1.0 / kNumKeypoints;  // ultralytics: ones(nkpt) / nkpt for non-COCO-person shapes
+        auto e = d / ((2 * sigma) * (2 * sigma) * (area + 1e-9) * 2);
+        pose_loss = (factor.view({-1, 1}) * ((1 - torch::exp(-e)) * kpt_mask_f)).mean();
+        kobj_loss = F::binary_cross_entropy_with_logits(pred_vis_fg, kpt_mask_f);
+    }
 
     LossOutput out;
-    out.box = box_loss;
-    out.cls = cls_loss;
-    out.dfl = dfl_loss;
-    out.kpt = kpt_loss;
-    out.total = box_loss * w.box + cls_loss * w.cls + dfl_loss * w.dfl + kpt_loss;
+    out.box = box_loss * w.box;
+    out.pose = pose_loss * w.pose;
+    out.kobj = kobj_loss * w.kobj;
+    out.cls = cls_loss * w.cls;
+    out.dfl = dfl * w.dfl;
+    out.total = (out.box + out.pose + out.kobj + out.cls + out.dfl) * static_cast<double>(B);
     return out;
 }
 

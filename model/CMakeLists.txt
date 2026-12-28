@@ -10,6 +10,7 @@ add_library(rubik_model STATIC
     src/loss.cpp
     src/plotting.cpp
     src/evaluate.cpp
+    src/sticker_hits.cpp
 )
 target_include_directories(rubik_model PUBLIC
     include
@@ -27,3 +28,7 @@ add_dependencies(train_cube_pose_8pt rubik_copy_opencv_dlls rubik_copy_torch_dll
 add_executable(export_cube_pose_8pt tools/export_cube_pose_8pt/main.cpp)
 target_link_libraries(export_cube_pose_8pt PRIVATE rubik_model)
 add_dependencies(export_cube_pose_8pt rubik_copy_opencv_dlls rubik_copy_torch_dlls)
+
+add_executable(evaluate_sticker_hits tools/evaluate_sticker_hits/main.cpp)
+target_link_libraries(evaluate_sticker_hits PRIVATE rubik_model)
+add_dependencies(evaluate_sticker_hits rubik_copy_opencv_dlls rubik_copy_torch_dlls)

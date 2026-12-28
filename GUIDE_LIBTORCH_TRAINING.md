@@ -156,9 +156,11 @@ writes JPEGs to `video_frames/`.
 
 **5.4 — Label in CVAT.** This step is manual and outside this project: create
 a CVAT task from `video_frames/`, label class `cube` (bbox) + `cube_corners`
-(8 keypoints, kp0-kp7, in a fixed order — front face TL/TR/BR/BL then back
-face TL/TR/BR/BL, visibility 2=visible/1=occluded/0=missing). Export as
-**COCO Keypoints 1.0**.
+(8 keypoints, kp0-kp7: a front face then the back corner behind each,
+visibility 2=visible/1=occluded/0=missing). Export as **COCO Keypoints 1.0**.
+The converter in 5.6 puts the corners into the canonical order
+(`common/include/rubik/cube_geometry.hpp`), so labelling order only has to
+be consistent within one cube.
 
 *Optional speed-up*: pre-label frames with an already-trained model so CVAT
 opens with boxes/corners roughly in place (see `pseudo_label_real_cube_images`
@@ -184,8 +186,16 @@ batches as you have. Writes `combined_keypoints/images/all/` +
   --images-root combined_keypoints\images\all `
   --output-root pose_dataset_cpp
 ```
-Writes `pose_dataset_cpp/images/{train,val}/`, `labels/{train,val}/`, and a
-`data.yaml` — this is what `train_cube_pose_8pt` reads via `--data`.
+Writes `pose_dataset_cpp/images/{train,val}/`, `labels/{train,val}/`, a
+`data.yaml` (with `flip_idx`, which horizontal-flip augmentation needs) and
+`split.json` — this is what `train_cube_pose_8pt` reads via `--data`.
+
+Same flags and same output as `rubik_training/coco_keypoints_to_yolo_pose.py`:
+whole clips and photo sessions go to one split (`--group-window real_cube=10`
+for numbered photo sets, `--test-group REGEX` for a held-out test split), and
+the same `--seed` gives the same split in both languages. To be certain both
+trainers see the same split, pass the other side's file with
+`--split-from <dataset>\split.json`.
 
 *(Optional QA before training: `check_keypoint_label_consistency.exe` flags
 mislabeled corner order; `visualize_keypoint_labels.exe` renders a contact
@@ -222,9 +232,8 @@ Python, `ultralytics`, or `colab_export_tflite.py` directly.
 
 **This gap is now bridged** — see [`DEPLOY_TO_APP.md`](DEPLOY_TO_APP.md) for
 the working, step-by-step path from a C++ checkpoint to a deployed `.tflite`
-(bridge → TFLite export → copy into the app), plus its current verification
-status (structurally verified; not yet proven bit-exact against a fully
-trained checkpoint).
+(bridge → TFLite export → copy into the app). A bridged model gives the same
+predictions as the C++ model it came from.
 
 ## 7. Training
 
@@ -232,41 +241,49 @@ Point `--data` at whichever dataset you actually have — the real one that
 already exists after Section 5 (or from the Python pipeline) is
 `shared_datasets/pose_dataset_combined_cvat_8pt`; `pose_dataset_cpp` in
 Section 5's example command was just an illustrative name for a fresh
-dataset, not something that exists on its own. Run from `rubik_training_cpp/`:
+dataset, not something that exists on its own. Run from `rubik_training_cpp/`.
+
+First, once: make the COCO-pretrained starting weights (the Python trainer
+starts from the same `yolov8n-pose.pt`):
+
+```powershell
+..\rubik_training\venv\Scripts\python.exe tools\ultralytics_to_cpp.py `
+  --weights yolov8n-pose.pt --output yolov8n-pose_cpp.pt
+```
+
+Then train. Defaults match `train_cube_pose_8pt.py` v8 (320 px, AdamW
+lr0 0.001 with cosine decay, degrees 25, scale 0.4, hsv-v 0.45, fliplr 0.5,
+blur/JPEG 0.15, mosaic 0.15 closed for the last 20 epochs, patience 60):
 
 ```powershell
 .\build\train_cube_pose_8pt.exe `
   --data ..\shared_datasets\pose_dataset_combined_cvat_8pt `
-  --epochs 240 --imgsz 640 --batch 8 --device 0 `
-  --project runs_cpp\pose --name cube_corners_8pt_v1
+  --model yolov8n-pose_cpp.pt --device 0 `
+  --project runs_cpp\pose --name cube_corners_8pt_cpp_v8
 ```
 
 - `--device 0` needs the GPU build (`configure_gpu.bat`, not plain
-  `configure.bat` — see `README_CPP.md`'s "GPU build" section for the CUDA
-  Toolkit install + the three CMake-level compatibility fixes it needed on
-  this machine). Confirmed working end-to-end (clean rebuild, GPU
-  correctly detected and used, loss decreases, graphs generate). Falls
-  back to CPU with a warning if the LibTorch build doesn't have CUDA
-  support (e.g. the plain CPU-only wheel from Option B) — use `--device
-  cpu` explicitly in that case. Measured on this machine at the real
-  training resolution (imgsz=640, batch=8): **~19s/epoch on GPU**, so 240
-  epochs is roughly **75-80 minutes** (patience defaults to 60, so it may
-  stop earlier if val loss plateaus). See `README_CPP.md`'s performance
-  note for why the GPU/CPU gap isn't larger yet, and what the two
-  optimizations already applied were.
-- Trains from **random initialization** (no pretrained-weight loading — see
-  `README_CPP.md`'s Phase 3 section for why), so expect it to need more
-  epochs/data than the Python pipeline's COCO-pretrained fine-tune to reach
-  comparable accuracy, if it gets there at all on a dataset this small.
-- Checkpoints: `runs_cpp/pose/<name>/weights/{last,best}.pt`, saved every
-  epoch (`best.pt` tracks lowest validation loss).
-- Lower `--imgsz` (e.g. 160-320) and `--batch` for faster iteration while
-  you're first getting a run working end-to-end; raise both for a real
-  training run.
+  `configure.bat` — see `README_CPP.md`'s "GPU build" section). Falls back
+  to CPU with a warning if the LibTorch build doesn't have CUDA support —
+  use `--device cpu` explicitly in that case.
+- `--model none` trains from random initialisation instead. Expect much
+  weaker results on a dataset this small; it is there for experiments only.
+- `best.pt` is picked like ultralytics does: highest box mAP50-95 + pose
+  mAP50-95 on val. Checkpoints: `runs_cpp/pose/<name>/weights/{last,best}.pt`
+  (EMA weights), plus `results.csv` with ultralytics' columns.
+- After training, the sticker-hit report runs on val (and test, if the
+  dataset has one) and is saved as `sticker_report_<split>.json` next to the
+  run. `--skip-report` turns it off. To score any checkpoint later:
+  `.\build\evaluate_sticker_hits.exe --model <best.pt> --data <dataset> --split val`.
+  A Python-trained `best.pt` can be scored by the same code after
+  `tools\ultralytics_to_cpp.py`, so both trainers' models can be compared
+  directly.
+- `--eval-only <checkpoint>` prints val metrics without training.
 
 Once trained, `export_cube_pose_8pt --weights runs_cpp\pose\<name>\weights\best.pt
 --output exported\model.pt` gives you the LibTorch archive described in
-Section 6 — useful for further C++-side work, not for the app.
+Section 6 — useful for further C++-side work. For the app, follow
+`DEPLOY_TO_APP.md`.
 
 ### Training graphs
 
@@ -286,5 +303,5 @@ on the val set and writes a set of plots into `runs_cpp/pose/<name>/`
   eyeball what's going wrong.
 
 `graphs_readme.txt`, written into the same folder, has the same explanations
-for later reference. See `README_CPP.md`'s Phase 3 section for how each
+for later reference. See `README_CPP.md`'s "Parity with the Python trainer" section for how each
 number is computed.

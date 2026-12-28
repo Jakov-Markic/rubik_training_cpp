@@ -32,69 +32,62 @@ LibTorch-trained model can't yet be deployed to the Flutter app).
   pipeline at a flexible `--imgsz`, e.g. 640, with proper NMS, while this
   tool runs the *wrapped, 320-fixed* export — different model
   configuration, not a bug; see the plan doc).
-- **Phase 3 (done)**: `train_cube_pose_8pt` / `export_cube_pose_8pt` — a
-  from-scratch LibTorch YOLOv8n-pose-shaped training pipeline, plus
-  automatic post-training evaluation graphs and GPU support. Verified
-  end-to-end on the real dataset (clean rebuild, both CPU and GPU): trains
-  without crashing, loss decreases over epochs, checkpoints save/reload,
-  all 7 graph files generate correctly. See "Phase 3 architecture" below
-  and the plan doc for the full design and its explicit scope caveats
-  (training-quality and mobile-deployment parity are not promised — see
-  "Deployment bridge").
+- **Phase 3 (done)**: `train_cube_pose_8pt` / `export_cube_pose_8pt` /
+  `evaluate_sticker_hits` — a LibTorch port of the Python trainer (YOLOv8n-pose
+  fine-tuned from COCO-pretrained weights, the full ultralytics 8.4.115 loss,
+  augmentation, validation and schedule), plus post-training graphs, the
+  sticker-hit report and GPU support. Checked number-for-number against
+  ultralytics — see "Parity with the Python trainer" below.
 
-## Phase 3 architecture
+## Parity with the Python trainer
+
+`rubik_training/train_cube_pose_8pt.py` (ultralytics 8.4.115, pinned in its
+`requirements.txt`) is the reference. The C++ trainer is meant to be the same
+training, not a look-alike, so each part below was ported from the ultralytics
+source and checked against it.
+
+| Part | C++ | Checked how |
+|---|---|---|
+| Model | `modules.cpp`, `yolo_pose_8pt.cpp`: YOLOv8n-pose with 8 keypoints, BN eps 1e-3 / momentum 0.03, SPPF `cv1` without activation (ultralytics 8.4), Detect bias init | Same weights give the same raw outputs as ultralytics (relative difference 0) |
+| Pretrained start | `--model yolov8n-pose_cpp.pt`, made by `tools/ultralytics_to_cpp.py` from `yolov8n-pose.pt`; 361 of 397 tensors transfer (all but the 17-keypoint head), as in Python | Same count as ultralytics' own transfer |
+| Loss | `loss.cpp`: v8PoseLoss with the TaskAlignedAssigner (top-k 10, alpha 0.5, beta 6, CIoU, DFL, OKS keypoint loss with sigma 1/8, kobj BCE), gains box 7.5 / pose 12 / kobj 1 / cls 0.5 / dfl 1.5 | Loss items identical and gradients within 3e-6 on batches with several cubes, tiny boxes, background images and unlabelled corners, at 320 and 640 |
+| Augmentation | `augment.cpp`, `dataset.cpp`: long-side resize, Mosaic with the recent-image buffer, RandomPerspective, blur / JPEG (`--blur-p`), HSV LUTs, flips with `flip_idx`, ultralytics' label checks | Same transforms and order as `v8_transforms`; random draws come from the C++ generator, so same distributions, not the same pixels |
+| Optimiser and schedule | AdamW with 3 parameter groups, nominal batch 64 accumulation, 3 warm-up epochs, cosine LR to `lrf`, grad clip 10, EMA, `close_mosaic` | Port of `BaseTrainer` |
+| Validation and best.pt | NMS (conf 0.001, IoU 0.7), box and keypoint (OKS) mAP with ultralytics' AP, fitness = box mAP50-95 + pose mAP50-95, early stopping | P, R, mAP50 and mAP50-95 identical to ultralytics on the same predictions |
+| Dataset converter | `coco_keypoints_to_yolo_pose`: canonical corner order, clip/session split with a bit-exact port of Python's `random`, label clean-up | Labels, `split.json` and `data.yaml` byte-identical to the Python converter for the same arguments |
+| Sticker-hit report | `evaluate_sticker_hits` (also run after training) | Same per-image hits and errors as `evaluate_sticker_hits.py` on the same model |
+
+On a 96-image synthetic set, 20 epochs at 320 px on CPU, both trainers
+followed the same loss curves (for example pose loss 6.6 vs 6.8 and box
+mAP50-95 0.75 vs 0.71 at epoch 20). Runs are not bit-identical: the random
+streams differ, and CPU/GPU kernels differ in the last bits.
+
+What is still different:
+
+- **Validation images** are letterboxed to a square. ultralytics validates
+  with rectangular batches (`rect=True`), so val mAP can differ slightly
+  (typically in the third decimal). Training is unaffected.
+- **No AMP**: the C++ trainer runs in float32. ultralytics uses mixed
+  precision on CUDA. Same maths, slightly different rounding.
+- **No MixUp / CutMix / CopyPaste**: all 0 in the Python configuration.
+  `--mixup` other than 0 is refused.
+- **One data-loading thread**: augmentation is not overlapped with the GPU.
+
+Old C++ checkpoints (trained before this port, with BN eps 1e-5, SPPF with
+an activation, and the simplified loss) are a different network. Retrain
+rather than reuse them.
 
 `model/include/rubik/`:
 
-- `modules.hpp` / `modules.cpp` — `Conv` (conv+BN+SiLU), `Bottleneck`,
-  `C2f`, `SPPF`, `DFL`: the same building blocks yolov8n-pose.yaml uses.
-- `yolo_pose_8pt.hpp` / `.cpp` — the assembled backbone/neck/head at the
-  n-scale channel widths (16/32/64/128/256), plus `make_anchors`/
-  `dist2bbox`/`flatten_levels` helpers shared with the loss.
-- `augment.hpp` / `.cpp` — letterbox, random affine (rotate/translate/
-  scale/shear), HSV jitter, random erasing, mosaic (see below).
-- `dataset.hpp` / `.cpp` — `PoseDataset` loads a YOLO-pose dataset
-  directory (as built by `coco_keypoints_to_yolo_pose`) and produces
-  augmented `{images, targets}` batches directly (no `torch::data`
-  `DataLoader` — mosaic needs cross-sample access that doesn't fit its
-  `Dataset`/`Stack` collation model cleanly).
-- `plotting.hpp` / `.cpp` — small OpenCV-drawn line/histogram/bar-chart
-  utilities (no matplotlib in C++).
-- `evaluate.hpp` / `.cpp` — runs the trained model over a dataset with no
-  augmentation/gradient and decodes each image's single highest-confidence
-  anchor (the same convention `pseudo_label_real_cube_images` and the
-  Flutter app's decode both use), producing per-sample confidence/IoU/
-  keypoint-error data the training tool turns into graphs after training
-  finishes (`results.png`, `confidence_hist.png`, `iou_hist.png`,
-  `pr_f1_curve.png`, `keypoint_error.png`, `val_predictions.jpg` — written to
-  `runs_cpp/pose/<name>/`, alongside `weights/`; see `graphs_readme.txt`
-  written into the same folder, or `GUIDE_LIBTORCH_TRAINING.md`, for what
-  each one shows).
-- `loss.hpp` / `.cpp` — CIoU box + DFL + BCE cls + OKS-style keypoint loss,
-  with a **single-GT-per-image simplified assigner**: every image here has
-  exactly one cube, so there's no cross-GT competition to resolve the way
-  ultralytics' full task-aligned assigner does. Candidate anchors = grid
-  points inside the GT box; top-k by `cls_score^0.5 * iou^6` become
-  positives. cls uses hard binary targets (positive=1/negative=0) rather
-  than ultralytics' soft alignment-metric-scaled targets — simpler, lower
-  bug-risk, a deliberate trade against exact parity.
-
-Augmentation scope, matching the CLI knobs `train_cube_pose_8pt.py`
-exposes: rotate/translate/scale/shear affine, HSV jitter, random erasing,
-and mosaic are implemented. `--perspective` is accepted but currently a
-no-op (its current default, `0.0005`, is already near-zero). `--mixup` is
-accepted but unimplemented (current training config never sets it nonzero,
-so this is a documented no-op, not a gap that matters today). Mosaic keeps
-exactly one object per composited sample (picks one of the 4 sub-images'
-object as the target) rather than a real multi-instance composite, to stay
-consistent with the loss's single-GT assumption.
-
-**No pretrained-weight loading**: unlike `train_cube_pose_8pt.py` (which
-fine-tunes from COCO-pretrained `yolov8n-pose.pt`), this trains from random
-initialization — ultralytics' `.pt` checkpoints are pickled Python objects
-that don't map onto this independently-built module graph. Expect slower/
-weaker convergence than the Python pipeline on the same small dataset;
-that gap is inherent to training from scratch, not a bug to fix.
+- `modules.hpp`, `yolo_pose_8pt.hpp` — the network, `load_state_pickle` for
+  pretrained weights.
+- `loss.hpp` — `compute_loss(raw, PoseTargets)`, every cube of an image is a
+  target.
+- `augment.hpp`, `dataset.hpp` — the training pipeline described above.
+- `evaluate.hpp` — `validate()` (the mAP that picks best.pt), plus the
+  single-best-detection decode used for the graphs.
+- `sticker_hits.hpp` — the app-realistic sticker-hit report.
+- `plotting.hpp` — OpenCV-drawn graphs (no matplotlib in C++).
 
 ### Deployment bridge
 
@@ -122,24 +115,15 @@ person config, produced a red herring 51-vs-24-channel "mismatch" that
 wasn't real — see the git history / conversation for that dead end if it
 recurs).
 
-**Verification status — read this before trusting it blindly**: the
-`load_state_dict(strict=True)` succeeds (every one of 397 tensors mapped,
-zero shape errors) and predictions from a bridged checkpoint are
-*correlated* with this codebase's own decode on the same images (same
-rough confidence range, same rough box region) — not the random/unrelated
-output you'd get from a genuinely wrong mapping. But they are **not
-bit-identical**, tested on a barely-trained 3-epoch smoke checkpoint. Most
-likely cause: LibTorch (C++) and PyTorch (Python) use different CPU
-floating-point kernels, and small per-layer differences compound across
-~40 conv layers; on a barely-converged model where many anchors have
-similar low confidence, that noise can flip which anchor wins the
-single-best-detection argmax, making that one prediction look very
-different even though the underlying weights are identical. This is
-**strong structural evidence, not a bit-for-bit mathematical proof** — the
-real test is re-running `--verify-images` after an actual full training
-run, where a converged model's correct anchor should dominate clearly
-enough that this kind of noise stops mattering, and where you can just
-look at whether the box lands on the cube.
+**Verification status**: the bridge is exact. With the model fixes above
+(BN eps 1e-3 and the SPPF activation, the two reasons a bridged model used to
+report 20-90% lower confidence), a C++-trained `best.pt` bridged into
+ultralytics gives the same predictions as the C++ model itself: the
+sticker-hit report on the bridged model and on the C++ checkpoint agreed on
+every image (largest difference 0.0004 corner errors, from float rounding).
+`bridge_to_ultralytics.py` now refuses a reference checkpoint built by an
+older ultralytics (SPPF with an activation, or another BN eps), because the
+copied weights would run in a different network.
 
 ## Build
 
@@ -200,44 +184,11 @@ combination; `CMakeLists.txt` stands in a no-op `INTERFACE IMPORTED` target
 for it — we don't use NVTX profiling markers, so this is inert, not a
 missing-feature workaround.
 
-**Performance note**: two optimizations landed after the GPU build first
-came up:
-
-1. `loss.cpp`'s per-image assignment loop used to call `.item<double>()`
-   ~28 times per image (4 for the GT box, 3×8 for the GT keypoints) to pull
-   values off the GPU one scalar at a time — each call forces a blocking
-   GPU→CPU sync, and at batch=8 that's ~224 blocking round-trips per
-   training step. Fixed by copying `targets` to CPU once per batch and
-   reading every scalar from that copy instead. The one sync that's
-   inherent to the algorithm (`torch::nonzero()`, since CUDA has to know
-   the match count to size its output) is unavoidable without a
-   fundamentally different padded/masked assignment scheme, and was left
-   as-is — one sync per image rather than ~28.
-2. `make_anchors()` was rebuilding the same anchor-point/stride tensors
-   from scratch on every single forward pass, even though they're constant
-   for a fixed input resolution. Now cached by (grid shapes, device,
-   offset).
-
-Measured impact (imgsz=320, batch=8, 15 epochs, averaging out fixed
-per-run startup cost): GPU went from ~18–19.6s/epoch to **16.7s/epoch**,
-CPU from ~26.3s/epoch to **23.0s/epoch** — both got ~10–15% faster, but the
-GPU/CPU *ratio* barely moved (~1.4x throughout). That's the tell that the
-sync fix, while real, was never the dominant cost: something that scales
-the same regardless of `--device` still dominates. That's almost certainly
-**data loading** — `dataset.cpp`'s image decode + letterbox + affine warp +
-HSV jitter all run synchronously on CPU/OpenCV with no overlap, so the GPU
-sits idle while each batch is prepared. For a model this small at 320px,
-CPU prep time is comparable to GPU compute time. At the real training
-resolution (640px = 4x the pixels), GPU compute per batch grows much
-faster than data-loading cost, so the achievable speedup should be
-meaningfully better there than this 320px benchmark suggests — a
-production-settings timing check (imgsz=640, batch=8) measured **~19s/epoch
-on GPU**, consistent with that expectation. Overlapping data loading with
-GPU compute (a prefetch thread) would close most of the remaining gap but
-hasn't been done — a real next step if training throughput matters more
-than what's here now. cuDNN is also not installed (separate NVIDIA
-download), so convolutions run without its optimized kernels; a smaller
-effect than the above given how small this model is.
+**Performance note**: the loss is fully vectorised (two host syncs per batch).
+The remaining bottleneck is data loading: decoding and augmentation run on
+the CPU between GPU steps, with no prefetch thread. On CPU at 320 px the C++
+trainer ran about 25% faster than ultralytics on the same synthetic set.
+cuDNN is optional and not installed here.
 
 Then build. Plain `cmake` isn't on `PATH` on this machine (no system
 install, only the venv's vendored copy), so use its full path:
@@ -267,17 +218,19 @@ the full flag list. One-line purpose per tool:
 | `visualize_keypoint_labels` | Render a contact-sheet of labeled corners for visual QA. |
 | `train_cube_pose_8pt` | Train the 8-keypoint cube-pose model (LibTorch, Phase 3). |
 | `export_cube_pose_8pt` | Export a trained checkpoint for deployment (LibTorch, Phase 3). |
+| `evaluate_sticker_hits` | App-realistic report: would the app sample the right stickers? |
+| `tools/ultralytics_to_cpp.py` | Convert `yolov8n-pose.pt` (or any ultralytics pose `.pt`) into the pretrained weights `--model` takes. |
+| `tools/bridge_to_ultralytics.py` | The other direction: a C++ checkpoint into ultralytics, for TFLite export. |
 
 ## Known deviations from the Python scripts
 
-- **`coco_keypoints_to_yolo_pose`'s train/val shuffle** uses `std::mt19937`
-  seeded with `--seed`, not Python's Mersenne-Twister-based
-  `random.shuffle`. Same split *size* and split *determinism* (same seed →
-  same split every run), but not the same split *membership* as the Python
-  tool given identical input and seed. Verified on the real dataset (183
-  images): both languages agree on the 164/19 train/val split *counts*,
-  and per-sample numeric values (box/keypoint coordinates) match exactly
-  — only which samples land in train vs. val differs.
+- **`coco_keypoints_to_yolo_pose`** now gives the same split as the Python
+  tool for the same `--seed` (a bit-exact port of CPython's `random`), and its
+  `--split-from` reads the Python tool's `split.json`. The one difference: an
+  annotation with fewer than 24 keypoint values is skipped instead of being
+  canonicalised (the Python tool has the same guard since v8). `--test-group`
+  uses `std::regex` (ECMAScript) instead of Python `re`; simple patterns like
+  `extra1/vid[12]` behave the same.
 - All other Phase-1 tools produced byte-identical (image outputs) or
   structurally-identical (JSON outputs, compared as parsed Python objects)
   results against the originals when run on the same real repo data during

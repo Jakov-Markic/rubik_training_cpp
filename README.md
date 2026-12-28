@@ -1,10 +1,11 @@
 # rubik_training_cpp
 
-Experimental C++/LibTorch port of the
+C++/LibTorch port of the
 [rubik_training](https://github.com/Jakov-Markic/rubik_training) Python
-pipeline — same pose-model training workflow (cube bbox + 8 corner
-keypoints), reimplemented from scratch in C++ to see how far a from-scratch
-LibTorch build could get without Python/Ultralytics at runtime. See
+pipeline — the same pose-model training (cube bbox + 8 corner keypoints,
+YOLOv8n-pose fine-tuned from COCO weights) and dataset tools, without
+Python/Ultralytics at runtime. Loss, metrics and dataset conversion are
+checked number-for-number against the Python/Ultralytics 8.4.115 versions. See
 **[README_CPP.md](README_CPP.md)** for the full status (what's verified vs.
 not), architecture, and build instructions — this file is just the entry
 point.

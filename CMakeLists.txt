@@ -40,6 +40,7 @@ add_library(rubik_common STATIC
     common/src/yolo_labels.cpp
     common/src/image_io.cpp
     common/src/geometry.cpp
+    common/src/cube_geometry.cpp
 )
 target_include_directories(rubik_common PUBLIC
     common/include

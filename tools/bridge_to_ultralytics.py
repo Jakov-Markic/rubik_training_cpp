@@ -114,6 +114,23 @@ def build_remapped_state(cpp_state: dict, reference_state: dict) -> dict:
     return remapped
 
 
+def check_reference_modules(model: torch.nn.Module) -> None:
+    """The C++ model matches ultralytics 8.4 exactly (verified tensor-for-tensor), which has
+    two details an older reference checkpoint may not: SPPF's first conv has no activation,
+    and BatchNorm uses eps=1e-3. Weights copied into a reference built differently would
+    run a different network, so refuse instead of exporting a silently wrong model."""
+    sppf = model.model[9]
+    if not isinstance(sppf.cv1.act, torch.nn.Identity):
+        raise RuntimeError(
+            "The reference's SPPF cv1 has an activation (pre-8.4 ultralytics). The C++ model has "
+            "none, as ultralytics 8.4 builds it. Use a reference trained with ultralytics 8.4.x "
+            "(rubik_training pins 8.4.115), e.g. a v8 best.pt."
+        )
+    eps = {m.eps for m in model.modules() if isinstance(m, torch.nn.BatchNorm2d)}
+    if eps != {1e-3}:
+        raise RuntimeError(f"The reference's BatchNorm eps is {sorted(eps)}, but the C++ model trains with 1e-3.")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--cpp-state", type=Path, required=True, help="Pickle from export_cube_pose_8pt --pickle-out")
@@ -141,6 +158,7 @@ def main() -> None:
     ref_model = YOLO(str(args.reference))
     reference_state = ref_model.model.state_dict()
     print(f"  {len(reference_state)} entries")
+    check_reference_modules(ref_model.model)
 
     print("Building remapped state dict...")
     remapped = build_remapped_state(cpp_state, reference_state)

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <filesystem>
+#include <string>
 #include <vector>
 
 #include <torch/torch.h>
@@ -63,5 +65,25 @@ torch::Tensor dist2bbox(const torch::Tensor& ltrb, const torch::Tensor& anchor_p
 
 // Flattens a per-level [B, C, H, W] list into [B, A_total, C] (concat over levels).
 torch::Tensor flatten_levels(const std::vector<torch::Tensor>& per_level);
+
+// Result of load_state_pickle: how many of the model's tensors were filled in.
+struct StateLoadReport {
+    int loaded = 0;                     // copied (name and shape matched)
+    std::vector<std::string> shape_mismatch;  // in both, different shape -> left as initialised
+    std::vector<std::string> missing;   // model tensors absent from the file -> left as initialised
+    int unused = 0;                     // file entries the model has no tensor for
+};
+
+// Loads a {name: tensor} pickle written with this codebase's own module names (e.g.
+// "stem.conv.weight") into the model -- parameters and buffers (BN running stats).
+// Mirrors ultralytics' pretrained transfer (intersect_dicts): every tensor whose name and
+// shape match is copied, anything else keeps its fresh initialisation. Produced either by
+// export_cube_pose_8pt --pickle-out (a C++ checkpoint) or by tools/ultralytics_to_cpp.py
+// (an ultralytics checkpoint such as the COCO-pretrained yolov8n-pose.pt, which is what
+// train_cube_pose_8pt.py fine-tunes from).
+StateLoadReport load_state_pickle(YoloPose8pt& model, const std::filesystem::path& path);
+
+// Copies every parameter and buffer of `src` into `dst` (same architecture).
+void copy_state(YoloPose8pt& dst, YoloPose8pt& src);
 
 }  // namespace rubik

@@ -2,14 +2,24 @@
 
 namespace rubik {
 
-ConvImpl::ConvImpl(int c1, int c2, int k, int s, int p, int g) {
+ConvImpl::ConvImpl(int c1, int c2, int k, int s, int p, int g, bool act_) : act(act_) {
     if (p < 0) p = k / 2;
     conv = register_module(
         "conv", torch::nn::Conv2d(torch::nn::Conv2dOptions(c1, c2, k).stride(s).padding(p).groups(g).bias(false)));
-    bn = register_module("bn", torch::nn::BatchNorm2d(c2));
+    // eps/momentum match ultralytics' initialize_weights() (eps=1e-3, momentum=0.03), not
+    // LibTorch's defaults (1e-5, 0.1). This matters twice: it changes training dynamics, and
+    // a checkpoint trained with the defaults evaluates differently once its weights are
+    // copied into an ultralytics model (whose BN layers keep eps=1e-3). Together with the
+    // SPPF activation below, this explains the bridge's "confidence 20-90% lower" mismatch
+    // that DEPLOY_TO_APP.md used to document: with both fixed, the same weights give the same
+    // outputs in LibTorch and ultralytics (checked tensor-for-tensor).
+    bn = register_module("bn", torch::nn::BatchNorm2d(torch::nn::BatchNorm2dOptions(c2).eps(1e-3).momentum(0.03)));
 }
 
-torch::Tensor ConvImpl::forward(const torch::Tensor& x) { return torch::silu(bn(conv(x))); }
+torch::Tensor ConvImpl::forward(const torch::Tensor& x) {
+    auto y = bn(conv(x));
+    return act ? torch::silu(y) : y;
+}
 
 BottleneckImpl::BottleneckImpl(int c1, int c2, bool shortcut, int g, double e) {
     int c_hidden = static_cast<int>(c2 * e);
@@ -44,7 +54,10 @@ torch::Tensor C2fImpl::forward(const torch::Tensor& x) {
 
 SPPFImpl::SPPFImpl(int c1, int c2, int k) {
     int c_hidden = c1 / 2;
-    cv1 = register_module("cv1", Conv(c1, c_hidden, 1, 1));
+    // ultralytics 8.4 SPPF: cv1 = Conv(c1, c_, 1, 1, act=False). Older ultralytics (and the
+    // first version of this port) had a SiLU here; the 8.4 trainer builds the model from the
+    // yaml with the new module, so yolov8n-pose fine-tuned today has no activation there.
+    cv1 = register_module("cv1", Conv(c1, c_hidden, 1, 1, -1, 1, /*act=*/false));
     cv2 = register_module("cv2", Conv(c_hidden * 4, c2, 1, 1));
     pool = register_module("pool", torch::nn::MaxPool2d(torch::nn::MaxPool2dOptions(k).stride(1).padding(k / 2)));
 }

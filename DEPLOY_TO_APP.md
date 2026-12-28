@@ -5,9 +5,9 @@
 You trained with `train_cube_pose_8pt.exe` (C++). To get that model into the
 app:
 
-1. **Bridge** it into a real ultralytics checkpoint (commands below) — this
-   now works, verified structurally correct but not yet bit-exact-proven
-   (see [Verification status](#verification-status)).
+1. **Bridge** it into a real ultralytics checkpoint (commands below). The
+   bridged model gives the same predictions as the C++ model (see
+   [Verification status](#verification-status)).
 2. **Export** that bridged checkpoint to TFLite, on Colab or WSL2 (Ultralytics'
    exporter needs Linux/macOS, not Windows).
 3. **Copy** the resulting `.tflite` into `solve_my_cube/assets/models/`.
@@ -44,14 +44,16 @@ everything required.
 # From rubik_training\:
 .\venv\Scripts\python.exe ..\rubik_training_cpp\tools\bridge_to_ultralytics.py `
   --cpp-state ..\rubik_training_cpp\bridge_out\cpp_state.pt `
-  --reference runs\pose\cube_corners_8pt_cvat_v4\weights\best.pt `
+  --reference runs\pose\cube_corners_8pt_cvat_v8\weights\best.pt `
   --output ..\rubik_training_cpp\bridge_out\bridged.pt
 ```
 
-`--reference` just supplies the correct *architecture* (any real,
-already-trained ultralytics checkpoint with `nc=1, kpt_shape=[8,3]` works —
-`cube_corners_8pt_cvat_v4`'s is fine) — its weights are entirely
-overwritten by `--cpp-state`'s. You'll get a `bridged.pt` that
+`--reference` just supplies the correct *architecture*: any ultralytics 8.4
+checkpoint with `nc=1, kpt_shape=[8,3]`, such as a v8 run's `best.pt`. Its
+weights are entirely overwritten by `--cpp-state`'s. The script refuses a
+reference built by an older ultralytics (SPPF with an activation, or a
+different BatchNorm eps), because the copied weights would then run in a
+different network. You'll get a `bridged.pt` that
 `ultralytics.YOLO()` can load like any other checkpoint.
 
 **Add `--verify-images <path1> <path2> ...` and `--verify-imgsz <N>`** to
@@ -62,9 +64,11 @@ trusting it (see [Verification status](#verification-status)).
 
 ## Step 2 — Export the bridged checkpoint to TFLite
 
-*(This is the same step `rubik_training/colab_export_tflite.py` already
-documents for a normally Python-trained checkpoint — `bridged.pt` behaves
-identically to any other ultralytics checkpoint from here on.)*
+*(This is the same step `rubik_training/export_tflite.py` and
+`colab_export_tflite.py` document for a Python-trained checkpoint —
+`bridged.pt` behaves identically to any other ultralytics checkpoint from
+here on. `export_tflite.py --weights bridged.pt` also writes the
+`model_contract.json` the app ships next to the model.)*
 
 Ultralytics' TFLite exporter needs Linux or macOS. Two ways to get one:
 
@@ -157,51 +161,26 @@ way to try the whole flow once.
 
 ## Verification status
 
-The bridge's name-correspondence table (`rubik_training_cpp/tools/bridge_to_ultralytics.py`'s
-`MODULE_MAP`) wasn't guessed — it was derived by dumping real ultralytics
-parameter shapes from an actual trained checkpoint and diffing them
-layer-by-layer against this C++ architecture. Result: the backbone+neck's
-135 parameters matched **positionally with zero shape mismatches**; the
-head matched by explicit group (box/cls/kpt branches × 3 FPN levels).
-`load_state_dict(strict=True)` succeeds — all 397 tensors accounted for,
-zero shape errors.
+The bridge's name-correspondence table (`tools/bridge_to_ultralytics.py`'s
+`MODULE_MAP`) was derived by diffing real ultralytics parameter shapes
+against this C++ architecture: all 397 tensors map, and
+`load_state_dict(strict=True)` succeeds.
 
-**Update (2026-08-24), re-tested on a real converged checkpoint:** `--verify-images`
-was re-run against `runs_cpp/pose/cube_corners_8pt_v1` (236 epochs, healthy
-convergence — not the earlier 3-epoch smoke test) on 5 val images, compared
-directly against `train_cube_pose_8pt.exe --eval-only` on the same
-checkpoint/images. Result is a mix of good and concerning:
+Earlier, bridged models reported 20-90% lower confidence than the C++ model
+itself. That had two causes in the C++ model, both now fixed: its BatchNorm
+used LibTorch's eps 1e-5 instead of ultralytics' 1e-3, and its SPPF had an
+activation that ultralytics 8.4 does not have. With both fixed:
 
-- **Box position and all 8 keypoints matched closely** (within roughly 1-4%
-  of frame) on every sample, and the same anchor/region was clearly selected
-  each time — so the earlier "different anchor wins on a barely-converged
-  model" theory is confirmed *not* the explanation, because that noise is
-  gone on a real model and the geometry still lines up. This part of the
-  bridge looks solid.
-- **Confidence did not match, and not as small noise — as a large, one-directional
-  gap on every single sample**: bridged confidence was lower than the C++
-  model's own value every time (0.041 vs 0.366, 0.746 vs 0.967, 0.630 vs
-  0.936, 0.631 vs 0.952, 0.804 vs 0.966 — roughly 20-90% relative drop,
-  never the other direction). A same-magnitude floating-point kernel
-  difference would be expected to scatter in both directions and shrink on
-  a confident, converged model; this is neither. That points to a real
-  remaining discrepancy specifically in how confidence/objectness is
-  computed — somewhere between the C++ head's forward pass and what
-  `ultralytics.YOLO`'s pose head (which the bridged checkpoint is loaded
-  into) actually computes for that channel — not in the bridged weights
-  themselves, since the box/keypoint branches (different weights, same
-  bridge mechanism) came through fine.
+- The same weights give the same raw outputs in LibTorch and ultralytics
+  (checked tensor-for-tensor with `yolov8n-pose.pt`).
+- A C++-trained `best.pt`, bridged and run through ultralytics by
+  `rubik_training/evaluate_sticker_hits.py`, scored exactly like the C++
+  checkpoint run through `evaluate_sticker_hits`: the same hits on every
+  image, corner errors within 0.0004 edge lengths.
 
-**Bottom line: do not deploy this bridge yet.** The keypoint geometry
-matching well is a good sign the weight-copying itself is correct, but a
-confidence gap this large and this consistent means the exported model's
-detection-confidence gating (`RubikDetector.minDetectionScore` and
-`keypointVisibleThreshold` in the Flutter app) would behave differently
-than intended — likely under-detecting real cubes, since every confidence
-value came through *lower*. Root-causing this means comparing the C++
-confidence-head implementation (`model/include/rubik/yolo_pose_8pt.hpp`)
-against ultralytics' pose head's actual objectness computation
-op-by-op — not yet done. Until then, use [Option A](#option-a--use-the-python-pipeline-instead).
+Checkpoints trained before this fix are a different network and should be
+retrained, not bridged. Before shipping any model, compare its sticker-hit
+report with the current app model's.
 
 ## Option A — use the Python pipeline instead
 
