@@ -94,3 +94,14 @@ full flag list.
   it takes to get a model from here into the Flutter app.
 - **[DEPLOY_TO_APP.md](DEPLOY_TO_APP.md)** — bridging a LibTorch-trained
   checkpoint into an Ultralytics-compatible export so it can reach the app.
+
+## License
+
+Copyright (C) 2026 Jakov Markic
+
+This project is licensed under the GNU Affero General Public License v3.0.
+See the LICENSE file.
+
+Parts of this code are ported from Ultralytics
+(https://github.com/ultralytics/ultralytics), licensed under AGPL-3.0,
+and were modified in 2026.
